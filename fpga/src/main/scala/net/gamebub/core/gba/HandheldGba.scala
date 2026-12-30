@@ -381,24 +381,24 @@ class HandheldGba extends Module with Core {
 
     gba.io.cartridge.isEmulated := false.B
     io.cartridge.enabled := true.B
-    io.cartridge.bank0Dir := gba.io.cartridge.AHiDir
-    io.cartridge.bank0Out := gba.io.cartridge.AHiOut
+    io.cartridge.bank0Dir := gba.io.cartridge.pins.AHiDir
+    io.cartridge.bank0Out := gba.io.cartridge.pins.AHiOut
     gba.io.cartridge.AHiIn := io.cartridge.bank0In
-    io.cartridge.bank1Dir := gba.io.cartridge.ADLoDir
-    io.cartridge.bank1Out := gba.io.cartridge.ADLoOut(15, 8)
-    io.cartridge.bank2Dir := gba.io.cartridge.ADLoDir
-    io.cartridge.bank2Out := gba.io.cartridge.ADLoOut(7, 0)
+    io.cartridge.bank1Dir := gba.io.cartridge.pins.ADLoDir
+    io.cartridge.bank1Out := gba.io.cartridge.pins.ADLoOut(15, 8)
+    io.cartridge.bank2Dir := gba.io.cartridge.pins.ADLoDir
+    io.cartridge.bank2Out := gba.io.cartridge.pins.ADLoOut(7, 0)
     gba.io.cartridge.ADLoIn := Cat(io.cartridge.bank1In, io.cartridge.bank2In)
 
     io.cartridge.bank3Dir := true.B
     io.cartridge.bank3Out := Cat(
       gba.io.cartridge.phi,
-      gba.io.cartridge.nWR,
-      gba.io.cartridge.nRD,
-      gba.io.cartridge.nCS,
+      gba.io.cartridge.pins.nWR,
+      gba.io.cartridge.pins.nRD,
+      gba.io.cartridge.pins.nCS,
     )
     io.cartridge.pin30Dir := true.B
-    io.cartridge.pin30Out := gba.io.cartridge.nCS2
+    io.cartridge.pin30Out := gba.io.cartridge.pins.nCS2
     io.cartridge.pin31Dir := false.B
     io.cartridge.pin31Out := DontCare
     gba.io.cartridge.IRQ := io.cartridge.pin31In
@@ -413,6 +413,7 @@ class HandheldGba extends Module with Core {
     emuCart.io.interface.AHiOut := DontCare
     emuCart.io.interface.AHiDir := DontCare
     emuCart.io.interface.nCS2 := true.B
+    emuCart.io.interface.pins := DontCare
     emuCart.io.interface.reqStart := false.B
     emuCart.io.interface.reqRom := DontCare
     emuCart.io.interface.reqWrite := DontCare

@@ -2,6 +2,18 @@ package gba.cart
 
 import chisel3._
 
+/// Signals for the pins of a physical GBA cartridge. All of these come directly from registers.
+class CartridgePins extends Bundle {
+  val nWR = Bool()
+  val nRD = Bool()
+  val nCS = Bool()
+  val nCS2 = Bool()
+  val ADLoOut = UInt(16.W)
+  val ADLoDir = Bool()  // 1 for output, 0 for input
+  val AHiOut = UInt(8.W)
+  val AHiDir = Bool()  // 1 for output, 0 for input
+}
+
 /// Physical GBA cartridge interface, with some additional signals to help with emulated cartridges.
 class CartridgeInterface extends Bundle {
   /// System clock (selectable)
@@ -24,6 +36,10 @@ class CartridgeInterface extends Bundle {
   val nCS2 = Output(Bool())
   /// Interrupt request or DMA request (active-high)
   val IRQ = Input(Bool())
+
+  /// Outputs for a physical cartridge (inactive if `isEmulated`). The other outputs have the timing
+  /// that an emulated cartridge expects, and may glitch.
+  val pins = Output(new CartridgePins)
 
   /// Non-physical signals to improve timing of emulated cartridge.
 

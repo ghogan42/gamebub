@@ -73,6 +73,11 @@ for r in [1, 2, 3, 4]:
         )
     )
 
+# Additional files (relative to the framework root) for specific core classes
+CORE_FILES: dict[str, list[str]] = {
+    "net.gamebub.core.gba.HandheldGba": ["verilog/handheld/gba_cartridge.xdc"],
+}
+
 
 def get_git_revision() -> str:
     try:
@@ -173,6 +178,7 @@ def build(
 
     # Add additional target RTL files
     all_files.extend(FRAMEWORK_ROOT / f for f in target.files)
+    all_files.extend(FRAMEWORK_ROOT / f for f in CORE_FILES.get(core_class, []))
     for dir in additional_file_dirs:
         for (dir, _, dir_files) in os.walk(dir):
             dir = Path(dir)

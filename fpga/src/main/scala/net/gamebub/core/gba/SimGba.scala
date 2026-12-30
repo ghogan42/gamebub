@@ -154,8 +154,11 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
 
   if (physicalCart) {
     val cart = gba.io.cartridge
-    val prevNCS = RegNext(cart.nCS, true.B)
-    val prevNRD = RegNext(cart.nRD, true.B)
+    // The registered outputs that drive the real cartridge pins (see CartridgeController). nCS, nCS2
+    // and nWR change on the falling clock edge; this model samples them at the end of the cycle.
+    val pins = cart.pins
+    val prevNCS = RegNext(pins.nCS, true.B)
+    val prevNRD = RegNext(pins.nRD, true.B)
     // Like a real Game Pak: A0-15 are latched when nCS falls and auto-increment on each nRD rising
     // edge; A16-23 are live address lines, valid from when nCS falls (constant within a burst, which
     // never crosses a 128 KiB page).
@@ -163,10 +166,10 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     val nextLatchedLow = WireDefault(regLatchedLow)
     val regHigh = RegInit(0.U(8.W))
     val nextHigh = WireDefault(regHigh)
-    when (!cart.nCS && prevNCS) {
-      nextLatchedLow := cart.ADLoOut
-      nextHigh := cart.AHiOut
-    } .elsewhen (!cart.nCS && cart.nRD && !prevNRD) {
+    when (!pins.nCS && prevNCS) {
+      nextLatchedLow := pins.ADLoOut
+      nextHigh := pins.AHiOut
+    } .elsewhen (!pins.nCS && pins.nRD && !prevNRD) {
       nextLatchedLow := regLatchedLow + 1.U
     }
     regLatchedLow := nextLatchedLow
@@ -175,8 +178,8 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     // A16-23 are live address lines during a ROM access: they must not change while nCS is low.
     // (Checked on the value just before the clock edge, i.e. the second half of the previous cycle,
     // since the controller may change A16-23 mid-cycle.)
-    val lateBad = RegNext(io.enable && !cart.nCS && !prevNCS && cart.AHiDir && cart.AHiOut =/= regHigh, false.B)
-    val lateValue = RegNext(cart.AHiOut)
+    val lateBad = RegNext(io.enable && !pins.nCS && !prevNCS && pins.AHiDir && pins.AHiOut =/= regHigh, false.B)
+    val lateValue = RegNext(pins.AHiOut)
     val lateHigh = RegNext(regHigh)
     when (lateBad) {
       printf(cf"CARTBUS: A16-23 changed during ROM access (latched=${lateHigh}%x now=${lateValue}%x)\n")
@@ -185,17 +188,17 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     val romData = cartRom.read(Cat(nextHigh, nextLatchedLow), true.B)
     // Per-cycle cartridge bus waveform (only when LOG_LEVELS enables sim.cartbus:debug).
     Logger("sim.cartbus", enable = io.enable).debug(
-      cf"CS=${cart.nCS} CS2=${cart.nCS2} RD=${cart.nRD} WR=${cart.nWR} " +
-      cf"AD=${Mux(cart.ADLoDir, cart.ADLoOut, cart.ADLoIn)}%x out=${cart.ADLoDir} " +
-      cf"AH=${Mux(cart.AHiDir, cart.AHiOut, cart.AHiIn)}%x out=${cart.AHiDir}")
+      cf"CS=${pins.nCS} CS2=${pins.nCS2} RD=${pins.nRD} WR=${pins.nWR} " +
+      cf"AD=${Mux(pins.ADLoDir, pins.ADLoOut, cart.ADLoIn)}%x out=${pins.ADLoDir} " +
+      cf"AH=${Mux(pins.AHiDir, pins.AHiOut, cart.AHiIn)}%x out=${pins.AHiDir}")
     // ROM-area writes (GPIO/RTC, flash cart registers): data must be on the bus before nWR falls.
     locally {
-      val prevWr = RegNext(cart.nWR, true.B)
-      val prevAdDriven = RegNext(cart.ADLoDir, false.B)
-      val prevAd = RegNext(cart.ADLoOut)
-      when (io.enable && !cart.nCS && !cart.nWR && prevWr &&
-          !(prevAdDriven && cart.ADLoDir && prevAd === cart.ADLoOut)) {
-        printf(cf"CARTBUS: ROM write data not set up before /WR fell (prev=${prevAd}%x driven=${prevAdDriven} now=${cart.ADLoOut}%x)\n")
+      val prevWr = RegNext(pins.nWR, true.B)
+      val prevAdDriven = RegNext(pins.ADLoDir, false.B)
+      val prevAd = RegNext(pins.ADLoOut)
+      when (io.enable && !pins.nCS && !pins.nWR && prevWr &&
+          !(prevAdDriven && pins.ADLoDir && prevAd === pins.ADLoOut)) {
+        printf(cf"CARTBUS: ROM write data not set up before /WR fell (prev=${prevAd}%x driven=${prevAdDriven} now=${pins.ADLoOut}%x)\n")
       }
     }
     val gpioAddress = regLatchedAddress >= (0xC2 / 2).U && regLatchedAddress <= (0xC8 / 2).U
@@ -206,30 +209,30 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     val romBusData = WireDefault(romCartData)
     if (slowCart) {
       val regReadLowCycles = RegInit(0.U(4.W))
-      regReadLowCycles := Mux(cart.nRD, 0.U, Mux(regReadLowCycles.andR, regReadLowCycles, regReadLowCycles + 1.U))
-      val prevDataDirOut = RegNext(cart.ADLoDir, true.B)
+      regReadLowCycles := Mux(pins.nRD, 0.U, Mux(regReadLowCycles.andR, regReadLowCycles, regReadLowCycles + 1.U))
+      val prevDataDirOut = RegNext(pins.ADLoDir, true.B)
       val readLowCycles = regReadLowCycles + 1.U  // including this cycle
       val valid = readLowCycles >= 2.U || !prevDataDirOut
       when (!valid) {
         romBusData := ~romCartData
       }
     }
-    when (!cart.nCS && !cart.nRD && !gpioAddress) {
+    when (!pins.nCS && !pins.nRD && !gpioAddress) {
       cart.ADLoIn := romBusData
     }
 
     if (physicalFlash) {
       val flashLogger = Logger("sim.flash", enable = io.enable)
-      val ce = !cart.nCS2
-      val we = !cart.nWR
-      val oe = !cart.nRD
+      val ce = !pins.nCS2
+      val we = !pins.nWR
+      val oe = !pins.nRD
       val prevActive = RegNext(ce && we, false.B)
       // Whether AD0-15 was driven with the same value for the *whole* previous cycle: the controller
       // can change it mid-cycle (clock.asBool), so also sample during the first (clock high) half.
-      val adFirstHalfDriven = withClock((!clock.asBool).asClock) { RegNext(cart.ADLoDir, false.B) }
-      val adFirstHalf = withClock((!clock.asBool).asClock) { RegNext(cart.ADLoOut) }
-      val prevAdDriven = RegNext(cart.ADLoDir && adFirstHalfDriven && adFirstHalf === cart.ADLoOut, false.B)
-      val prevAd = RegNext(Mux(cart.ADLoDir, cart.ADLoOut, cart.ADLoIn))
+      val adFirstHalfDriven = withClock((!clock.asBool).asClock) { RegNext(pins.ADLoDir, false.B) }
+      val adFirstHalf = withClock((!clock.asBool).asClock) { RegNext(pins.ADLoOut) }
+      val prevAdDriven = RegNext(pins.ADLoDir && adFirstHalfDriven && adFirstHalf === pins.ADLoOut, false.B)
+      val prevAd = RegNext(Mux(pins.ADLoDir, pins.ADLoOut, cart.ADLoIn))
       val regAddress = Reg(UInt(16.W))
       val regData = Reg(UInt(8.W))
       val regIdMode = RegInit(false.B)
@@ -237,14 +240,14 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
       val regBankNext = RegInit(false.B)  // next write selects the bank
       // Address latched on the later of /CE and /WE falling.
       when (ce && we && !prevActive) {
-        val stable = prevAdDriven && cart.ADLoDir && prevAd === cart.ADLoOut
-        regAddress := Mux(stable, cart.ADLoOut, prevAd)
+        val stable = prevAdDriven && pins.ADLoDir && prevAd === pins.ADLoOut
+        regAddress := Mux(stable, pins.ADLoOut, prevAd)
         when (!stable) {
-          flashLogger.error(cf"FLASH: address not set up before /WE fell (prev=${prevAd}%x driven=${prevAdDriven} now=${cart.ADLoOut}%x)")
+          flashLogger.error(cf"FLASH: address not set up before /WE fell (prev=${prevAd}%x driven=${prevAdDriven} now=${pins.ADLoOut}%x)")
         }
       }
       when (ce && we) {
-        regData := Mux(cart.AHiDir, cart.AHiOut, 0xFF.U)
+        regData := Mux(pins.AHiDir, pins.AHiOut, 0xFF.U)
       }
       // Command processed when the write ends (earlier of /CE and /WE rising).
       when (prevActive && !(ce && we)) {
@@ -272,10 +275,10 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
       val regReadAddress = Reg(UInt(16.W))
       val readAddress = WireDefault(regReadAddress)
       when (readActive && !prevReadActive) {
-        val stable = prevAdDriven && cart.ADLoDir && prevAd === cart.ADLoOut
-        readAddress := Mux(stable, cart.ADLoOut, prevAd)
+        val stable = prevAdDriven && pins.ADLoDir && prevAd === pins.ADLoOut
+        readAddress := Mux(stable, pins.ADLoOut, prevAd)
         when (!stable) {
-          flashLogger.error(cf"FLASH: read address not set up before /CE,/OE fell (prev=${prevAd}%x driven=${prevAdDriven} now=${cart.ADLoOut}%x)")
+          flashLogger.error(cf"FLASH: read address not set up before /CE,/OE fell (prev=${prevAd}%x driven=${prevAdDriven} now=${pins.ADLoOut}%x)")
         }
       }
       regReadAddress := readAddress
@@ -283,7 +286,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
       if (busHold) {
         // Level held on A16-23: whatever was last driven (by the FPGA, or by the cart while reading).
         val regHeld = RegInit(0.U(8.W))
-        val busValue = Mux(cart.AHiDir, cart.AHiOut, Mux(readActive, flashData & regHeld, regHeld))
+        val busValue = Mux(pins.AHiDir, pins.AHiOut, Mux(readActive, flashData & regHeld, regHeld))
         regHeld := busValue
         when (readActive) {
           cart.AHiIn := flashData & regHeld

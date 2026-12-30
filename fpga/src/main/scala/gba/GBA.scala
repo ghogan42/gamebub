@@ -179,6 +179,8 @@ class GBA extends Module {
   cart.io.busTargetRom <> cartPrefetch.io.cartInitiatorRom
   cart.io.busTargetRomRegion := cartPrefetch.io.cartInitiatorRomRegion
   cart.io.abortRequest := cartPrefetch.io.cartInitiatorAbortRequest
+  cart.io.earlyWriteValid := busArbiter.io.accessSource(3, 0).orR
+  cart.io.earlyWriteData := dma.io.nextStoreData
 
   // Link port controller
   val link = Module(new Link)

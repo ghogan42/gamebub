@@ -2,7 +2,7 @@ package net.gamebub.core.gba
 
 import chisel3._
 import _root_.circt.stage.ChiselStage
-import chisel3.util.{Cat, SRAM}
+import chisel3.util.{Cat, RegEnable, SRAM}
 import gba._
 import gba.apu.ApuOutput
 import gba.cart.emu.{EmulatedCartridge, VerificationEmulatedCartridge}
@@ -191,11 +191,26 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
       cf"CS=${pins.nCS} CS2=${pins.nCS2} RD=${pins.nRD} WR=${pins.nWR} " +
       cf"AD=${Mux(pins.ADLoDir, pins.ADLoOut, cart.ADLoIn)}%x out=${pins.ADLoDir} " +
       cf"AH=${Mux(pins.AHiDir, pins.AHiOut, cart.AHiIn)}%x out=${pins.AHiDir}")
-    // ROM-area writes (GPIO/RTC, flash cart registers): data must be on the bus before nWR falls.
+    // ROM-area writes (GPIO/RTC, flash cart registers): data must be on the bus before nWR falls (nWR
+    // changes mid-cycle, so compare with the first half of the cycle), and must be the intended data
+    // when nWR rises (also mid-cycle, so it must still be there at the end of the first half).
     locally {
       val prevWr = RegNext(pins.nWR, true.B)
-      val prevAdDriven = RegNext(pins.ADLoDir, false.B)
-      val prevAd = RegNext(pins.ADLoOut)
+      val firstHalf = (!clock.asBool).asClock
+      val prevAdDriven = withClock(firstHalf) { RegNext(pins.ADLoDir, false.B) }
+      val prevAd = withClock(firstHalf) { RegNext(pins.ADLoOut) }
+      val lastLowAd = RegEnable(pins.ADLoOut, !pins.nWR)
+      when (io.enable && pins.nCS2 && pins.nWR && !prevWr && !(prevAdDriven && prevAd === lastLowAd)) {
+        printf(cf"CARTBUS: ROM write data not held until /WR rose (low=${lastLowAd}%x now=${prevAd}%x driven=${prevAdDriven})\n")
+      }
+      // Compare with what the bus asked for.
+      import chisel3.util.experimental.BoringUtils
+      val busData = BoringUtils.bore(gba.cart.io.busTargetRom.dataWrite)
+      val inWrite = BoringUtils.bore(gba.cart.state) === _root_.gba.cart.CartridgeController.State.RomStage1 &&
+        BoringUtils.bore(gba.cart.currentIsWrite)
+      when (io.enable && inWrite && !(pins.ADLoDir && pins.ADLoOut === busData)) {
+        printf(cf"CARTBUS: wrong ROM write data (pins=${pins.ADLoOut}%x driven=${pins.ADLoDir} bus=${busData}%x)\n")
+      }
       when (io.enable && !pins.nCS && !pins.nWR && prevWr &&
           !(prevAdDriven && pins.ADLoDir && prevAd === pins.ADLoOut)) {
         printf(cf"CARTBUS: ROM write data not set up before /WR fell (prev=${prevAd}%x driven=${prevAdDriven} now=${pins.ADLoOut}%x)\n")

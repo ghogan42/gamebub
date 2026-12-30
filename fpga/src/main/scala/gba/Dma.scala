@@ -50,6 +50,8 @@ class Dma extends Module {
     val blockCpu = Output(Bool())
     /// The bus completes a cycle (any in-flight access finishes, a new one can start).
     val busCycle = Input(Bool())
+    /// Store data one cycle early: valid in the cycle a store is requested (and while it's in progress).
+    val nextStoreData = Output(UInt(32.W))
   })
   private val logger = Logger("dma", enable = io.enable)
 
@@ -77,6 +79,9 @@ class Dma extends Module {
   // DMA0 "ROM" sources, which are masked into this range) don't update it, so the store
   // repeats the last value transferred by any channel.
   val dataLatch = Reg(UInt(32.W))
+  val nextDataLatch = WireDefault(dataLatch)
+  dataLatch := nextDataLatch
+  io.nextStoreData := nextDataLatch
 
   io.blockCpu := false.B
   // Whether a higher priority channel than the one being processed in the loop below is active.
@@ -259,9 +264,9 @@ class Dma extends Module {
         // Complete Load
         when (bus.CLKEN && !regSourceInvalid) {
           when (isSizeWord) {
-            dataLatch := bus.RDATA
+            nextDataLatch := bus.RDATA
           } .otherwise {
-            dataLatch := Fill(2, Mux(regSourceAddressHalfword.asBool, bus.RDATA(31, 16), bus.RDATA(15, 0)))
+            nextDataLatch := Fill(2, Mux(regSourceAddressHalfword.asBool, bus.RDATA(31, 16), bus.RDATA(15, 0)))
           }
         }
 

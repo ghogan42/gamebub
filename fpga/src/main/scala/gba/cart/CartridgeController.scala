@@ -86,6 +86,11 @@ class CartridgeController extends Module {
     val busTargetRom = new TargetInterface(16.W)
     val busTargetRomRegion = Input(Vec(3, Bool()))
     val busTargetRam = new TargetInterface(8.W)
+
+    /// Whether earlyWriteData has the (word) data of a ROM write already in the cycle of its request,
+    /// i.e. for DMA. (The bus only provides write data in the cycle after the request.)
+    val earlyWriteValid = Input(Bool())
+    val earlyWriteData = Input(UInt(32.W))
   })
   val logger = Logger("cart", enable = io.enable)
 
@@ -123,6 +128,8 @@ class CartridgeController extends Module {
   // nCS, nCS2 and nWR change half a cycle later (falling edge), so that the address is stable around
   // the falling edge of nCS / nCS2, and the write data around both edges of nWR. nRD doesn't have the
   // extra half cycle, because read data is sampled on the same clock edge that raises it.
+  // EXPERIMENTAL: when a new burst starts right as another one ends (immediateRomStart), nCS goes high
+  // in the middle of the requesting cycle, and low again one cycle later to latch the new address.
   val physical = !io.cartridge.isEmulated
   val pinADLo = Reg(UInt(16.W))
   val pinAHi = Reg(UInt(8.W))
@@ -131,7 +138,8 @@ class CartridgeController extends Module {
   val pin_nRD = RegInit(1.U(1.W))
   pin_nRD := next_nRD | io.cartridge.isEmulated
   val fallingClock = (!clock.asBool).asClock
-  val pin_nCS = withClock(fallingClock) { RegNext(reg_nCS | io.cartridge.isEmulated, 1.U(1.W)) }
+  val pulse_nCS = WireDefault(false.B)
+  val pin_nCS = withClock(fallingClock) { RegNext(reg_nCS | pulse_nCS | io.cartridge.isEmulated, 1.U(1.W)) }
   val pin_nCS2 = withClock(fallingClock) { RegNext(reg_nCS2 | io.cartridge.isEmulated, 1.U(1.W)) }
   val pin_nWR = withClock(fallingClock) { RegNext(reg_nWR | io.cartridge.isEmulated, 1.U(1.W)) }
   io.cartridge.pins.nCS := pin_nCS
@@ -182,11 +190,12 @@ class CartridgeController extends Module {
   // We can do back-to-back ROM requests (and RAM requests), as long as nCS has been raised high.
   val endRomBurst = WireDefault(false.B)
   val endRamBurst = WireDefault(false.B)
-  // A non-sequential ROM request normally needs nCS to have gone high first (a physical cart latches
-  // the address on its falling edge), costing a cycle when it ends a burst that kept nCS low (e.g. a
-  // prefetch burst). An emulated cartridge takes the address from reqStart instead, so it can start
-  // immediately, like on hardware. Except for addresses that may hit an emulated peripheral (EEPROM
-  // in region 2, GPIO in the first 256 bytes) the cartridge has, which do rely on the nCS edge.
+  // A non-sequential ROM request needs nCS to have gone high first (the cart latches the address on its
+  // falling edge). When it ends a burst that kept nCS low (e.g. a prefetch burst), it still starts
+  // immediately, like on hardware: an emulated cartridge takes the address from reqStart, and a
+  // physical one gets a one cycle nCS pulse (pulse_nCS). Except for addresses that may hit an emulated
+  // peripheral (EEPROM in region 2, GPIO in the first 256 bytes) the cartridge has, which rely on
+  // reg_nCS going high.
   val romPeripheralPossible = (romRequests(2) && io.cartridge.emuHasEeprom) ||
     (romRequestAddress(23, 7) === 0.U && io.cartridge.emuHasGpio)
   // Except when the aborted access (e.g. a prefetch fetch) is in its last wait cycle, i.e. would complete
@@ -194,8 +203,16 @@ class CartridgeController extends Module {
   // NanoBoyAdvance's prefetch model).
   val abortingLastCycle = state === State.RomStage1 && waitCounter === 0.U
   val immediateRomStart = hasRomRequest && reg_nCS === 0.U && (endRomBurst || (io.abortRequest && !abortingLastCycle)) &&
-    io.cartridge.isEmulated && !romPeripheralPossible
+    !romPeripheralPossible
+  pulse_nCS := io.enable && immediateRomStart
   val initialRomWait = Mux1H(romRequests, waitRomFirst)
+  // Extra cycles in RomStage0. Emulated: 0 if total waits is 2, otherwise 1.
+  // Physical accesses at the common 3-wait setting: a single address cycle (nCS falls in the middle),
+  // then nRD low for 2 cycles, or the write data on the bus and nWR low for 2 cycles starting half a
+  // cycle later (see RomStage0). At 2 waits they still take an extra cycle.
+  val initialRomCounter = Mux(physical,
+    Mux(initialRomWait === 1.U, 0.U, 1.U),
+    Mux(initialRomWait === 2.U, 0.U, 1.U))
   when (state === State.Idle || endRomBurst || endRamBurst || immediateRomStart) {
     when (hasRomRequest && (reg_nCS === 1.U || immediateRomStart)) {
       logger.debug(cf"Start Rom(${romRequests.asUInt}%b) request addr=${romRequestAddress << 1}%x wr=$romRequestWrite")
@@ -221,11 +238,7 @@ class CartridgeController extends Module {
         pinAHi := romRequestAddress(23, 16)
         pinAHiDir := physical
 
-        // Initial burst wait: 0 [extra] cycles if total waits is 2,
-        // otherwise 1. Physical cartridges always have two cycles: nCS falls in the middle of the
-        // first, which leaves 1.5 cycles before nRD, and writes need an address cycle + a data cycle
-        // (see RomStage0).
-        waitCounter := Mux(initialRomWait === 2.U && !physical, 0.U, 1.U)
+        waitCounter := initialRomCounter
       }
     } .elsewhen (ramTarget.request && reg_nCS2 === 1.U) {
       logger.debug(cf"Start Ram request addr=${ramTarget.address(15, 0)}%x wr=${ramTarget.write}")
@@ -277,12 +290,12 @@ class CartridgeController extends Module {
         }
         when (waitCounter === 0.U) {
           state := State.RomStage1
-          // Physical cartridge reads at the common 3-wait setting take one extra cycle: 2 address
-          // cycles, then nRD low for 2 cycles.
-          // Physical cartridge writes: an address cycle, a data cycle (nWR high; e.g. EZ-Flash Omega
-          // needs the data set up before nWR falls), then nWR low for at least 2 cycles (a 1 cycle
-          // pulse is too short for some carts, e.g. a bootleg Emerald's ROM-area writes). This adds a
-          // cycle to physical ROM writes at 3 or 2 first-access waits.
+          // Physical cartridge reads at the common 3-wait setting: 1 address cycle, then nRD low for 2
+          // cycles. Same total as on a GBA.
+          // Physical cartridge writes: the data is on the bus half a cycle before nWR falls (e.g.
+          // EZ-Flash Omega needs it set up), then nWR is low for at least 2 cycles (a 1 cycle pulse is
+          // too short for some carts, e.g. a bootleg Emerald's ROM-area writes), and the data stays for
+          // half a cycle after nWR rises.
           val longReadStrobe = physical && !currentIsWrite && wait === 1.U
           waitCounter := Mux(longReadStrobe, 1.U,
             Mux(physicalWrite, VecInit(1.U, 1.U, 1.U, 5.U)(wait), VecInit(1.U, 0.U, 0.U, 5.U)(wait)))
@@ -349,6 +362,8 @@ class CartridgeController extends Module {
             reg_nWR := 0.U
           } .otherwise {
             next_nRD := 0.U
+            // A DMA from ROM to ROM reads right after a write.
+            pinADLoDir := false.B
           }
           currentAddress := romRequestAddress
           currentIsWrite := romRequestWrite
@@ -360,11 +375,17 @@ class CartridgeController extends Module {
             waitCounter := Mux1H(currentRequestPort, Seq(1.U, 3.U, 7.U))
           }
           when (physical && romRequestWrite) {
-            // The write data only arrives in the next cycle, and has to be on the bus before nWR
-            // falls: go through the data cycle again (nCS stays low, so the address isn't latched).
-            state := State.RomStage0
-            waitCounter := 1.U
-            reg_nWR := 1.U
+            when (io.earlyWriteValid) {
+              // Data on the bus now, half a cycle before nWR falls.
+              pinADLo := Mux(romRequestAddress(0), io.earlyWriteData(31, 16), io.earlyWriteData(15, 0))
+              pinADLoDir := true.B
+            } .otherwise {
+              // The write data only arrives in the next cycle, and has to be on the bus before nWR
+              // falls: go through the data cycle again (nCS stays low, so the address isn't latched).
+              state := State.RomStage0
+              waitCounter := 1.U
+              reg_nWR := 1.U
+            }
           }
         }
       } .elsewhen (!romRequestNextSequential || (hasRomRequest && !romRequestSequential)) {
@@ -489,7 +510,11 @@ class CartridgeController extends Module {
       currentAddress := romRequestAddress
       currentIsWrite := romRequestWrite
       currentRequestPort := romRequests.asUInt
-      waitCounter := Mux(initialRomWait === 2.U, 0.U, 1.U)
+      waitCounter := initialRomCounter
+      pinADLo := romRequestAddress(15, 0)
+      pinADLoDir := physical
+      pinAHi := romRequestAddress(23, 16)
+      pinAHiDir := physical
     }
   }
 }

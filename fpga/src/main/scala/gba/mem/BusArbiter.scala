@@ -32,6 +32,9 @@ class BusArbiter(numInputs: Int) extends Module {
 
     /// Whether each initiator should be blocked from making accesses (e.g. to halt the CPU)
     val blockInitiators = Input(UInt(numInputs.W))
+
+    /// One-hot: the initiator of the access starting this cycle, otherwise of the last one.
+    val accessSource = Output(UInt(numInputs.W))
   })
   private val logger = Logger("bus.arbiter", enable = io.enable)
 
@@ -153,6 +156,7 @@ class BusArbiter(numInputs: Int) extends Module {
       }
     }
   }
+  io.accessSource := Mux(busCycle && isRequesting, requestChosen.asUInt, regRequestSource.asUInt)
   // Set WDATA based on the request from last bus cycle.
   io.outputPort.WDATA := Mux1H(regRequestSource, io.inputPorts.map(_.WDATA))
 

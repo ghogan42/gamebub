@@ -171,7 +171,6 @@ class GBA extends Module {
   val cartPrefetch = Module(new CartridgePrefetch)
   cartPrefetch.io.enable := io.enable
   cartPrefetch.io.prefetchEnabled := cart.io.prefetchEnabled
-  cartPrefetch.io.isEmulated := io.cartridge.isEmulated
   cartPrefetch.io.busTargetRamRequest := cart.io.busTargetRam.request
   cartPrefetch.io.busTargetRamNextRequest := cart.io.busTargetRam.nextRequest
   bus.io.targetPort(7) <> cartPrefetch.io.busTargetRom0

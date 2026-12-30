@@ -87,9 +87,6 @@ class CartridgePrefetch extends Module {
   val io = IO(new Bundle {
     val enable = Input(Bool())
     val prefetchEnabled = Input(Bool())
-    /// Whether the cartridge is emulated. The timing refinements for whole-word buffer reads and aborted
-    /// bursts are only used then: accesses to a physical cartridge keep the hardware-verified behavior.
-    val isEmulated = Input(Bool())
 
     val busTargetRom0 = new TargetInterface(16.W, wide = true)
     val busTargetRom1 = new TargetInterface(16.W, wide = true)
@@ -117,7 +114,7 @@ class CartridgePrefetch extends Module {
   val romRequestNextSeq = romTargets(0).nextSeq // nextSeq is the same for all targets
   val romRequestDataWrite = Mux1H(romRequests, romTargets.map(_.dataWrite))
   val romRequestIsData = Mux1H(romRequests, romTargets.map(_.isData))
-  val romRequestWide = Mux1H(romRequests, romTargets.map(_.wideRequest.get)) && io.isEmulated
+  val romRequestWide = Mux1H(romRequests, romTargets.map(_.wideRequest.get))
   // Parameters set below during a request.
   romInitiator.request := false.B
   romInitiator.address := DontCare
@@ -427,35 +424,29 @@ class CartridgePrefetch extends Module {
           // Request for something else, abort current prefetch.
           logger.debug(cf"Abort prefetch (ROM request) addr=${romRequestAddress << 1}%x fetching=${regRequestAddress << 1}%x isData=${romRequestIsData}")
           abortRequest := true.B
-          when (io.isEmulated) {
-            // Hand the new request to the controller right away, which starts it this cycle.
-            romInitiator.request := true.B
-            romInitiator.address := romRequestAddress
-            romInitiator.write := romRequestWrite
-            romInitiator.sequential := romRequestSequential
-            romInitiator.nextSeq := romRequestNextSeq
-            romInitiator.dataWrite := romRequestDataWrite
-            io.cartInitiatorRomRegion := VecInit(romRequests)
-          }
+          // Hand the new request to the controller right away (an emulated cart starts it this
+          // cycle; a physical cart starts it next cycle, once nCS has gone high).
+          romInitiator.request := true.B
+          romInitiator.address := romRequestAddress
+          romInitiator.write := romRequestWrite
+          romInitiator.sequential := romRequestSequential
+          romInitiator.nextSeq := romRequestNextSeq
+          romInitiator.dataWrite := romRequestDataWrite
+          io.cartInitiatorRomRegion := VecInit(romRequests)
           when (io.enable) {
             buffer.io.flush := true.B
-            regState := State.Idle
-            when (io.isEmulated) {
-              regState := State.Passthrough
-              regRequestAddress := romRequestAddress
-              regRequestRegion := VecInit(romRequests)
-              regRequestEligible := !romRequestIsData && io.prefetchEnabled
-            }
+            regState := State.Passthrough
+            regRequestAddress := romRequestAddress
+            regRequestRegion := VecInit(romRequests)
+            regRequestEligible := !romRequestIsData && io.prefetchEnabled
           }
         }
       } .elsewhen (hasRamRequest) {
         // Cartridge ram request came in, abort current prefetch
         logger.debug("Abort prefetch (RAM request)")
         abortRequest := true.B
-        when (io.isEmulated) {
-          // No ROM request to hand over (the controller would otherwise start one immediately).
-          romInitiator.request := false.B
-        }
+        // No ROM request to hand over (the controller would otherwise start one immediately).
+        romInitiator.request := false.B
         when (io.enable) {
           buffer.io.flush := true.B
           regState := State.Idle
@@ -476,9 +467,7 @@ class CartridgePrefetch extends Module {
           }
           // Make sure the burst ends, without requesting the next address.
           abortRequest := true.B
-          when (io.isEmulated) {
-            romInitiator.request := false.B
-          }
+          romInitiator.request := false.B
         } .otherwise {
           when (io.enable) {
             buffer.io.writeEnable := true.B

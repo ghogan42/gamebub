@@ -2,11 +2,14 @@ package gba.cart
 
 import chisel3._
 
-/// Signals for the pins of a physical GBA cartridge. All of these come directly from registers.
+/// Signals for the pins of a physical GBA cartridge. All of these come directly from registers, except
+/// nCS: these are the values for the first and second half of the *next* clock cycle, to be registered
+/// by a DDR output register.
 class CartridgePins extends Bundle {
   val nWR = Bool()
   val nRD = Bool()
-  val nCS = Bool()
+  val nCSFirstHalf = Bool()
+  val nCSSecondHalf = Bool()
   val nCS2 = Bool()
   val ADLoOut = UInt(16.W)
   val ADLoDir = Bool()  // 1 for output, 0 for input

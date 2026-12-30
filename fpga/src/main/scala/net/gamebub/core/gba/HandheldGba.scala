@@ -296,6 +296,11 @@ class HandheldGba extends Module with Core {
 
   // Gameboy
   val gba = Module(new GBA)
+
+  // Output register for the physical cartridge's nCS (see CartridgePins).
+  val oddrCartNCS = Module(new xilinx.ODDRWrapper(initial = true))
+  oddrCartNCS.io.D1 := gba.io.cartridge.pins.nCSFirstHalf
+  oddrCartNCS.io.D2 := gba.io.cartridge.pins.nCSSecondHalf
   when (regCoreReset || regCoreResetOnce) {
     gba.reset := true.B
   }
@@ -397,7 +402,7 @@ class HandheldGba extends Module with Core {
       gba.io.cartridge.phi,
       gba.io.cartridge.pins.nWR,
       gba.io.cartridge.pins.nRD,
-      gba.io.cartridge.pins.nCS,
+      oddrCartNCS.io.Q,
     )
     io.cartridge.pin30Dir := true.B
     io.cartridge.pin30Out := gba.io.cartridge.pins.nCS2

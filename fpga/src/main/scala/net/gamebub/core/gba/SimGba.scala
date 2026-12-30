@@ -157,7 +157,9 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     // The registered outputs that drive the real cartridge pins (see CartridgeController). nCS, nCS2
     // and nWR change on the falling clock edge; this model samples them at the end of the cycle.
     val pins = cart.pins
-    val prevNCS = RegNext(pins.nCS, true.B)
+    // nCS comes from a DDR output register: its level in the first and second half of this cycle.
+    val nCSFirstHalf = RegNext(pins.nCSFirstHalf, true.B)
+    val pin_nCS = RegNext(pins.nCSSecondHalf, true.B)
     val prevNRD = RegNext(pins.nRD, true.B)
     // Like a real Game Pak: A0-15 are latched when nCS falls and auto-increment on each nRD rising
     // edge; A16-23 are live address lines, valid from when nCS falls (constant within a burst, which
@@ -166,10 +168,10 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     val nextLatchedLow = WireDefault(regLatchedLow)
     val regHigh = RegInit(0.U(8.W))
     val nextHigh = WireDefault(regHigh)
-    when (!pins.nCS && prevNCS) {
+    when (!pin_nCS && nCSFirstHalf) {
       nextLatchedLow := pins.ADLoOut
       nextHigh := pins.AHiOut
-    } .elsewhen (!pins.nCS && pins.nRD && !prevNRD) {
+    } .elsewhen (!pin_nCS && pins.nRD && !prevNRD) {
       nextLatchedLow := regLatchedLow + 1.U
     }
     regLatchedLow := nextLatchedLow
@@ -178,7 +180,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     // A16-23 are live address lines during a ROM access: they must not change while nCS is low.
     // (Checked on the value just before the clock edge, i.e. the second half of the previous cycle,
     // since the controller may change A16-23 mid-cycle.)
-    val lateBad = RegNext(io.enable && !pins.nCS && !prevNCS && pins.AHiDir && pins.AHiOut =/= regHigh, false.B)
+    val lateBad = RegNext(io.enable && !pin_nCS && !nCSFirstHalf && pins.AHiDir && pins.AHiOut =/= regHigh, false.B)
     val lateValue = RegNext(pins.AHiOut)
     val lateHigh = RegNext(regHigh)
     when (lateBad) {
@@ -188,7 +190,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
     val romData = cartRom.read(Cat(nextHigh, nextLatchedLow), true.B)
     // Per-cycle cartridge bus waveform (only when LOG_LEVELS enables sim.cartbus:debug).
     Logger("sim.cartbus", enable = io.enable).debug(
-      cf"CS=${pins.nCS} CS2=${pins.nCS2} RD=${pins.nRD} WR=${pins.nWR} " +
+      cf"CS=${pin_nCS} CS2=${pins.nCS2} RD=${pins.nRD} WR=${pins.nWR} " +
       cf"AD=${Mux(pins.ADLoDir, pins.ADLoOut, cart.ADLoIn)}%x out=${pins.ADLoDir} " +
       cf"AH=${Mux(pins.AHiDir, pins.AHiOut, cart.AHiIn)}%x out=${pins.AHiDir}")
     // ROM-area writes (GPIO/RTC, flash cart registers): data must be on the bus before nWR falls (nWR
@@ -211,7 +213,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
       when (io.enable && inWrite && !(pins.ADLoDir && pins.ADLoOut === busData)) {
         printf(cf"CARTBUS: wrong ROM write data (pins=${pins.ADLoOut}%x driven=${pins.ADLoDir} bus=${busData}%x)\n")
       }
-      when (io.enable && !pins.nCS && !pins.nWR && prevWr &&
+      when (io.enable && !pin_nCS && !pins.nWR && prevWr &&
           !(prevAdDriven && pins.ADLoDir && prevAd === pins.ADLoOut)) {
         printf(cf"CARTBUS: ROM write data not set up before /WR fell (prev=${prevAd}%x driven=${prevAdDriven} now=${pins.ADLoOut}%x)\n")
       }
@@ -232,7 +234,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
         romBusData := ~romCartData
       }
     }
-    when (!pins.nCS && !pins.nRD && !gpioAddress) {
+    when (!pin_nCS && !pins.nRD && !gpioAddress) {
       cart.ADLoIn := romBusData
     }
 

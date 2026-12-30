@@ -116,6 +116,8 @@ class CartridgeController extends Module {
 
   // Control signals come directly from registers to avoid glitches.
   val reg_nCS = RegInit(1.U(1.W))
+  val next_nCS = WireDefault(reg_nCS)
+  reg_nCS := next_nCS
   val reg_nRD = RegInit(1.U(1.W))
   val next_nRD = WireDefault(reg_nRD)
   reg_nRD := next_nRD
@@ -128,8 +130,11 @@ class CartridgeController extends Module {
   // nCS, nCS2 and nWR change half a cycle later (falling edge), so that the address is stable around
   // the falling edge of nCS / nCS2, and the write data around both edges of nWR. nRD doesn't have the
   // extra half cycle, because read data is sampled on the same clock edge that raises it.
-  // EXPERIMENTAL: when a new burst starts right as another one ends (immediateRomStart), nCS goes high
-  // in the middle of the requesting cycle, and low again one cycle later to latch the new address.
+  // EXPERIMENTAL: when a new burst starts right as another one ends (immediateRomStart), nCS is high
+  // for the first half of the first address cycle, and then falls to latch the new address. Reads with
+  // more than 3 waits have two address cycles, and nCS only falls in the middle of the second one.
+  // That needs a DDR output register (outside this module): the request arrives too late in the cycle
+  // to act on it at the falling clock edge.
   val physical = !io.cartridge.isEmulated
   val pinADLo = Reg(UInt(16.W))
   val pinAHi = Reg(UInt(8.W))
@@ -139,10 +144,14 @@ class CartridgeController extends Module {
   pin_nRD := next_nRD | io.cartridge.isEmulated
   val fallingClock = (!clock.asBool).asClock
   val pulse_nCS = WireDefault(false.B)
-  val pin_nCS = withClock(fallingClock) { RegNext(reg_nCS | pulse_nCS | io.cartridge.isEmulated, 1.U(1.W)) }
+  // Whether nCS stays high for another cycle, although reg_nCS is low.
+  val nextHold_nCS = WireDefault(false.B)
+  val hold_nCS = RegNext(nextHold_nCS, false.B)
+  when (!io.enable) { nextHold_nCS := hold_nCS }
   val pin_nCS2 = withClock(fallingClock) { RegNext(reg_nCS2 | io.cartridge.isEmulated, 1.U(1.W)) }
   val pin_nWR = withClock(fallingClock) { RegNext(reg_nWR | io.cartridge.isEmulated, 1.U(1.W)) }
-  io.cartridge.pins.nCS := pin_nCS
+  io.cartridge.pins.nCSFirstHalf := reg_nCS === 1.U || hold_nCS || pulse_nCS || io.cartridge.isEmulated
+  io.cartridge.pins.nCSSecondHalf := next_nCS === 1.U || nextHold_nCS || io.cartridge.isEmulated
   io.cartridge.pins.nCS2 := pin_nCS2
   io.cartridge.pins.nRD := pin_nRD
   io.cartridge.pins.nWR := pin_nWR
@@ -193,7 +202,7 @@ class CartridgeController extends Module {
   // A non-sequential ROM request needs nCS to have gone high first (the cart latches the address on its
   // falling edge). When it ends a burst that kept nCS low (e.g. a prefetch burst), it still starts
   // immediately, like on hardware: an emulated cartridge takes the address from reqStart, and a
-  // physical one gets a one cycle nCS pulse (pulse_nCS). Except for addresses that may hit an emulated
+  // physical one gets a short nCS pulse (pulse_nCS). Except for addresses that may hit an emulated
   // peripheral (EEPROM in region 2, GPIO in the first 256 bytes) the cartridge has, which rely on
   // reg_nCS going high.
   val romPeripheralPossible = (romRequests(2) && io.cartridge.emuHasEeprom) ||
@@ -228,7 +237,7 @@ class CartridgeController extends Module {
 
       when (io.enable) {
         state := State.RomStage0
-        reg_nCS := 0.U
+        next_nCS := 0.U
         currentAddress := romRequestAddress
         currentIsWrite := romRequestWrite
         currentRequestPort := romRequests.asUInt
@@ -329,7 +338,7 @@ class CartridgeController extends Module {
 
           when (!romRequestNextSequential || romAddressAtPageEnd) {
             // The request is definitely not being continued with a burst, put nCS back high
-            reg_nCS := 1.U
+            next_nCS := 1.U
           }
         }
       }
@@ -392,7 +401,7 @@ class CartridgeController extends Module {
         // Time to end the request
         endRomBurst := true.B
         when (io.enable) {
-          reg_nCS := 1.U
+          next_nCS := 1.U
         }
       } .otherwise {
         // Still in a burst (keep nCS high), but haven't yet received a request.
@@ -493,7 +502,7 @@ class CartridgeController extends Module {
   // It is assumed that the requester will ignore any data returned.
   when (io.enable && io.abortRequest) {
     state := State.Idle
-    reg_nCS := 1.U
+    next_nCS := 1.U
     reg_nCS2 := 1.U
     next_nRD := 1.U
     reg_nWR := 1.U
@@ -506,11 +515,12 @@ class CartridgeController extends Module {
     io.cartridge.reqWrite := romRequestWrite
     when (io.enable) {
       state := State.RomStage0
-      reg_nCS := 0.U
+      next_nCS := 0.U
       currentAddress := romRequestAddress
       currentIsWrite := romRequestWrite
       currentRequestPort := romRequests.asUInt
       waitCounter := initialRomCounter
+      nextHold_nCS := physical && !romRequestWrite && (initialRomWait === 0.U || initialRomWait === 3.U)
       pinADLo := romRequestAddress(15, 0)
       pinADLoDir := physical
       pinAHi := romRequestAddress(23, 16)

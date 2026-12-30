@@ -72,25 +72,58 @@ mod settings {
 
     pub static PAGE_GENERAL: Page = Page {
         name: "General",
-        entries: &[
-            Entry::SystemDatetime {
-                name: "Date and Time (UTC)",
-            },
-            Entry::List {
-                name: "Startup Action",
-                key: &keys::STARTUP_ACTION,
-                choices: &["Main Menu", "Run Cartridge"],
-            },
-            Entry::Checkbox {
-                name: "Require long press to power on (*)",
-                key: &keys::DEEP_SLEEP,
-            },
-            Entry::List {
-                name: "Auto-dim screen on inactivity",
-                key: &keys::DIM_TIMEOUT,
-                choices: &["1 min", "3 min", "5 min", "Never"],
-            },
-        ],
+        entries: PAGE_GENERAL_ENTRIES,
+    };
+
+    /// "Extra Color Fix" is rev4-only: its gains were measured from that
+    /// revision's ILI9806E panel, and the FPGA stage that applies them is
+    /// only built for rev4. Hiding it elsewhere beats showing a setting
+    /// that silently does nothing.
+    #[cfg(feature = "has_ili9806e")]
+    static PAGE_GENERAL_ENTRIES: &[Entry] = &[
+        PAGE_GENERAL_DATETIME,
+        PAGE_GENERAL_STARTUP,
+        PAGE_GENERAL_DEEP_SLEEP,
+        PAGE_GENERAL_DIM_TIMEOUT,
+        PAGE_GENERAL_COLOR_TEMP,
+        Entry::List {
+            name: "Extra Color Fix",
+            key: &keys::EXTRA_COLOR_FIX,
+            // choices: &["None", "D75", "D65", "Custom"],
+            choices: &["None", "D75", "Custom 1", "Custom 2"],
+        },
+    ];
+
+    #[cfg(not(feature = "has_ili9806e"))]
+    static PAGE_GENERAL_ENTRIES: &[Entry] = &[
+        PAGE_GENERAL_DATETIME,
+        PAGE_GENERAL_STARTUP,
+        PAGE_GENERAL_DEEP_SLEEP,
+        PAGE_GENERAL_DIM_TIMEOUT,
+        PAGE_GENERAL_COLOR_TEMP,
+    ];
+
+    const PAGE_GENERAL_DATETIME: Entry = Entry::SystemDatetime {
+        name: "Date and Time (UTC)",
+    };
+    const PAGE_GENERAL_STARTUP: Entry = Entry::List {
+        name: "Startup Action",
+        key: &keys::STARTUP_ACTION,
+        choices: &["Main Menu", "Run Cartridge"],
+    };
+    const PAGE_GENERAL_DEEP_SLEEP: Entry = Entry::Checkbox {
+        name: "Require long press to power on (*)",
+        key: &keys::DEEP_SLEEP,
+    };
+    const PAGE_GENERAL_DIM_TIMEOUT: Entry = Entry::List {
+        name: "Auto-dim screen on inactivity",
+        key: &keys::DIM_TIMEOUT,
+        choices: &["1 min", "3 min", "5 min", "Never"],
+    };
+    const PAGE_GENERAL_COLOR_TEMP: Entry = Entry::List {
+        name: "Color Temperature",
+        key: &keys::COLOR_TEMPERATURE,
+        choices: &["Normal", "Warm", "Cool"],
     };
 
     pub static PAGE_DOCK: Page = Page {
@@ -128,6 +161,13 @@ mod settings {
                 key: &keys::DMG_COLOR_PALETTE,
                 choices: &["Grayscale", "DMG Green", "GB Pocket"],
             },
+            Entry::List {
+                name: "Pixel Effects",
+                key: &keys::GB_PIXEL_EFFECT,
+                choices: &[
+                    "None", "Grid", "Stripe", "RGB Grid", "Shadow 1", "Shadow 2", "Shadow 3",
+                ],
+            },
         ],
     };
 
@@ -150,6 +190,18 @@ mod settings {
             Entry::Checkbox {
                 name: "Warn about missing BIOS",
                 key: &keys::GBA_BIOS_WARNING,
+            },
+            Entry::List {
+                name: "Pixel Effects",
+                key: &keys::GBA_PIXEL_EFFECT,
+                choices: &[
+                    "None",
+                    "Grid",
+                    "Stripe",
+                    "RGB Grid",
+                    "Scanlines - Light",
+                    "Scanlines - Dark",
+                ],
             },
         ],
     };
@@ -341,7 +393,17 @@ impl SettingsModel {
 
         match entry {
             settings::Entry::Checkbox { key, .. } => key.set(&value.bool_value),
-            settings::Entry::List { key, .. } => key.set(&value.int_value),
+            settings::Entry::List { key, .. } => {
+                key.set(&value.int_value);
+                // Color temperature and the extra color fix apply globally and
+                // live, unlike most List settings which are only read when a
+                // core/cartridge loads.
+                if std::ptr::eq(*key, &crate::kvs::keys::COLOR_TEMPERATURE) {
+                    Device::lock().set_color_temperature(value.int_value);
+                } else if std::ptr::eq(*key, &crate::kvs::keys::EXTRA_COLOR_FIX) {
+                    Device::lock().set_extra_color_fix(value.int_value);
+                }
+            }
             settings::Entry::SystemDatetime { .. } => {
                 let dt = convert_settings_datetime(&value.datetime_value).unwrap();
                 let dt = dt.replace_second(0).unwrap();

@@ -65,13 +65,27 @@ class Link extends Module {
     0.U(1.W),
   )
 
+  /// Pin levels as seen on the port: driven value for outputs, input level otherwise.
+  val pinLevels = ((io.port.dir.asUInt & io.port.out.asUInt) |
+    (~io.port.dir.asUInt & io.port.in.asUInt)).asTypeOf(new Link.Ports)
+
   io.irq := false.B
   io.mmio <> MmioMap(
-    0x120 -> MmioMap.Entry.rw16(regDataB0, regDataB1),
-    0x124 -> MmioMap.Entry.rw16(regDataB2, regDataB3),
-    // SIOCNT
+    // SIODATA32 is only writable by the CPU in Normal 32-bit mode (SIOMULTI0-3 are receive registers).
+    0x120 -> MmioMap.Entry(
+      MmioMap.ReadFn(regDataB0, regDataB1),
+      MmioMap.WriteFn((enable, data, mask) => {
+        when (enable && mode === Link.Mode.Normal && regSiocnt(12)) {
+          regDataB0 := MMIO.mask(regDataB0, data(15, 0), mask(1, 0))
+          regDataB1 := MMIO.mask(regDataB1, data(31, 16), mask(3, 2))
+        }
+      })
+    ),
+    0x124 -> MmioMap.Entry(MmioMap.ReadFn(regDataB2, regDataB3), MmioMap.WriteFn()),
+    // SIOCNT (+ SIODATA8 / SIOMLT_SEND, which reads as 0 in UART mode)
     0x128 -> MmioMap.Entry(
-      MmioMap.ReadFn(Cat(regDataA, 0.U(1.W), regSiocnt(14, 8), siocntReadValueLo)),
+      MmioMap.ReadFn(Cat(
+        Mux(mode === Link.Mode.Uart, 0.U, regDataA), 0.U(1.W), regSiocnt(14, 8), siocntReadValueLo)),
       MmioMap.WriteFn((enable, data, mask) => {
         when (enable) {
           regSiocnt := MMIO.mask(regSiocnt, data(15, 0), mask(1, 0))
@@ -85,7 +99,7 @@ class Link extends Module {
     0x134 -> MmioMap.Entry(
       MmioMap.ReadFn({
         val out = Wire(new Link.RegisterRcnt)
-        out.pinData := io.port.in.asUInt
+        out.pinData := pinLevels.asUInt
         out.pinDir := regGpioPinDir
         out.interrupt := regGpioInterrupt
         out._unused := 0.U
@@ -136,11 +150,13 @@ class Link extends Module {
         }
         (regJoyRecv, true.B)
       }),
-      MmioMap.WriteFn(regJoyRecv),
+      // Written by the JOY bus, not the CPU.
+      MmioMap.WriteFn(),
     ),
     // JOY_TRANS
     0x154 -> MmioMap.Entry(
-      MmioMap.ReadFn(regJoyTrans),
+      // Write-only.
+      MmioMap.ReadFn(0.U(32.W)),
       MmioMap.WriteFn((enable, data, mask) => {
         when (enable) {
           regJoyTrans := MMIO.mask(regJoyTrans, data, mask)
@@ -186,6 +202,16 @@ class Link extends Module {
   io.port.dir.sd := true.B
   io.port.dir.sc := false.B
 
+  // SIOCNT low byte outside Normal/Multi (which set it in their handlers):
+  // UART: R/W bits + receive FIFO empty (UART transfers are not implemented).
+  // GPIO/JOY: Normal-mode layout, with SI as the current pin level.
+  when (mode === Link.Mode.Uart) {
+    siocntReadValueLo := (regSiocnt(7, 0) & "h8F".U) | "h20".U
+    io.port.dir.sd := false.B
+  } .elsewhen (mode === Link.Mode.Gpio || mode === Link.Mode.Joybus) {
+    siocntReadValueLo := (regSiocnt(7, 0) & "h8B".U) | Cat(pinLevels.si, 0.U(2.W))
+  }
+
   val uartTimer = Module(new UartTimer)
   uartTimer.io.enable := io.enable
   uartTimer.io.baudrate := DontCare
@@ -219,6 +245,7 @@ class Link extends Module {
   private def handleNormal(): Unit = {
     val regBusy = RegInit(false.B)
     val regMasterHold = Reg(Bool())
+    val regHoldCounter = Reg(UInt(3.W))
     val regBitCounter = Reg(UInt(6.W))
     val regClockCounter = Reg(UInt(5.W))
     val regClockOut = Reg(Bool())
@@ -282,6 +309,7 @@ class Link extends Module {
         // Tick every clock *edge* (rising or falling)
         val tick = Mux(fastClock, nextClockCounter(2) =/= regClockCounter(2), nextClockCounter(5))
         when (tick) {
+          regClockCounter := 0.U
           logger.debug("Normal master clock tick")
           regClockOut := !regClockOut
           when (regClockOut) {
@@ -323,8 +351,12 @@ class Link extends Module {
         when (nextBitCounter === 0.U) {
           logger.info("Normal transfer done")
           when (isMaster) {
-            // Master needs to hold data for another half cycle or so for slave to read.
+            // Master holds the data for a few more cycles (for the slave to read) before the
+            // transfer completes. Hardware measures 5 cycles from the last rising edge to completion
+            // at any clock rate, counting the 1-cycle start delay (regSiocntStart) and the 3-cycle SI
+            // sample delay (regSampleDelay) -- so 1 here.
             regMasterHold := true.B
+            regHoldCounter := 0.U
           } .otherwise {
             regBusy := false.B
             io.irq := interruptEnable
@@ -340,7 +372,10 @@ class Link extends Module {
 
       when (regMasterHold) {
         regClockOut := true.B
-        when (clockFalling) {
+        clockFalling := false.B
+        clockRising := false.B
+        regHoldCounter := regHoldCounter + 1.U
+        when (regHoldCounter === (Link.NormalMasterHoldCycles - 1).U) {
           logger.info("Master hold complete")
           regBusy := false.B
           io.irq := interruptEnable
@@ -424,6 +459,11 @@ class Link extends Module {
           } .otherwise {
             regState := Link.MultiState.SlaveReceive
           }
+        }
+        when (siocntStartSet && !isInLow) {
+          // A slave writing the start bit still reads it back as busy until a transfer ends
+          // (mGBA suite 'M: SIOCNT', no cable).
+          regBusy := true.B
         }
       }
       is (Link.MultiState.MasterTransmit) {
@@ -837,6 +877,10 @@ class Link extends Module {
 }
 
 object Link {
+  /// Cycles from the last SI sample until a Normal mode master transfer completes. Together with
+  /// the 1-cycle start delay and the 3-cycle SI sample delay: 5 from the last rising clock edge.
+  val NormalMasterHoldCycles = 1
+
   class Ports extends Bundle {
     val so = Bool()
     val si = Bool()

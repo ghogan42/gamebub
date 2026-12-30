@@ -45,6 +45,11 @@ class Dma extends Module {
     val stopVideo = Input(Bool())
 
     val busInitiator = Vec(4, new BusInterface)
+
+    /// Whether the CPU must be kept off the bus (DMA startup cycles).
+    val blockCpu = Output(Bool())
+    /// The bus completes a cycle (any in-flight access finishes, a new one can start).
+    val busCycle = Input(Bool())
   })
   private val logger = Logger("dma", enable = io.enable)
 
@@ -58,7 +63,8 @@ class Dma extends Module {
       (0xB0 + (i * 12)) -> MmioMap.Entry.w(regConfigSource(i)),
       (0xB4 + (i * 12)) -> MmioMap.Entry.w(regConfigDest(i)),
       (0xB8 + (i * 12)) -> MmioMap.Entry(
-        MmioMap.ReadFn(0.U(8.W), regConfigControl(i)),
+        // Count is write-only (reads 0); control bits 0-4 are unused and bit 11 (DRQ) only exists on DMA3.
+        MmioMap.ReadFn(0.U(8.W), regConfigControl(i).asUInt & (if (i == 3) "hFFE0" else "hF7E0").U),
         MmioMap.WriteFn(regConfigCount(i), regConfigControl(i))
       )
     ))
@@ -66,6 +72,17 @@ class Dma extends Module {
 
   // Whether any channel is active and in the "store" phase.
   val isAnyChannelStoring = WireDefault(false.B)
+
+  // DMA data latch, shared by all channels. Loads from below EWRAM (BIOS, unmapped; also
+  // DMA0 "ROM" sources, which are masked into this range) don't update it, so the store
+  // repeats the last value transferred by any channel.
+  val dataLatch = Reg(UInt(32.W))
+
+  io.blockCpu := false.B
+  // Whether a higher priority channel than the one being processed in the loop below is active.
+  var higherChannelActive = false.B
+  // Whether a higher priority channel is active and still has to do its initial internal cycle.
+  var higherChannelStarting = false.B
 
   for (i <- 0 until 4) {
     val configSource = regConfigSource(i)
@@ -84,8 +101,12 @@ class Dma extends Module {
     val regInitial = Reg(Bool())  // Whether this is the initial load-store cycle.
     val regAccessedCart = Reg(Bool()) // Whether the cartridge has already been accessed this cycle
     val regStage = Reg(UInt(1.W))
-    val dataLatch = Reg(UInt(32.W))
     val regSourceAddressHalfword = Reg(UInt(1.W))
+    val regSourceInvalid = Reg(Bool())
+    /// Remaining internal cycles at the end of a transfer, during which the DMA still owns the bus.
+    val regFinishCycles = RegInit(0.U(2.W))
+    /// Whether the DMA still has to take the bus for its initial internal cycle.
+    val regStartup = RegInit(false.B)
 
     val busActive = WireDefault(false.B)
     io.irq(i) := false.B
@@ -138,6 +159,7 @@ class Dma extends Module {
         regInitial := true.B
         regStage := 0.U
         regAccessedCart := false.B
+        regStartup := true.B
       }
     }
 
@@ -151,8 +173,36 @@ class Dma extends Module {
     }
     val isNotBlocked = !isAnyChannelStoring || regStage === 1.U || !regInitial
 
+    // Internal cycles (GBATEK: 2I): one when the DMA takes over the bus, before its first access,
+    // and one at the end, the cycle the transfer completes (plus regFinishCycles more, none).
+    // The cartridge prefetch unit keeps running during the first one, which matters when the DMA
+    // then accesses the cartridge (mGBA suite timing tests: DMA from/to ROM with prefetch).
+    val isStarting = active && regStartup && !higherChannelActive
+    when (isStarting) {
+      // Keep the CPU from starting new accesses; the cycle in which the bus is free is the internal cycle.
+      io.blockCpu := true.B
+      when (io.enable && io.busCycle) {
+        regStartup := false.B
+      }
+    }
+    val isCompleting = active && regStage === 0.U && regCount === 0.U && !regInitial
+    when (isCompleting) {
+      io.blockCpu := true.B
+    }
+    when (regFinishCycles =/= 0.U) {
+      io.blockCpu := true.B
+      when (io.enable) {
+        regFinishCycles := regFinishCycles - 1.U
+      }
+    }
+
     // Run DMA
-    when (io.enable && active && isNotBlocked) {
+    // A channel waits for its own initial cycle (it only gets one once no higher priority channel is
+    // active). While a higher priority channel does its initial cycle (it already owns the bus), a
+    // lower priority one can finish a store but not start a new load: with two channels triggered
+    // together (e.g. on H-blank), the higher priority one must go first (Phantasy Star Collection
+    // relies on DMA2 reading back DMA1's value as open bus).
+    when (io.enable && active && isNotBlocked && !regStartup && !(regStage === 0.U && higherChannelStarting)) {
       when (regStage === 0.U) {
         val complete = regCount === 0.U && !regInitial
         // Begin Load (if not end)
@@ -167,6 +217,7 @@ class Dma extends Module {
         }
         // Complete Store (if not initial)
         regSourceAddressHalfword := regSource(1)
+        regSourceInvalid := regSource(regSource.getWidth - 1, 25) === 0.U
 
         // Check if the DMA is complete.
         when (bus.CLKEN) {
@@ -174,6 +225,7 @@ class Dma extends Module {
             logger.info(cf"${i}: complete")
             io.irq(i) := control.irq
             active := false.B
+            regFinishCycles := 0.U
             when (control.repeat && isAudioFifo) {
               // Audio fifo is forced at 4 words and fixed destination
               regCount := 4.U
@@ -190,19 +242,22 @@ class Dma extends Module {
             regStage := 1.U
             regCount := regCount - 1.U
 
-            switch (control.sourceControl) {
-              is (DmaAddressControl.increment) {
-                regSource := regSource + Mux(isSizeWord, 4.U, 2.U)
-              }
-              is (DmaAddressControl.decrement) {
-                regSource := regSource - Mux(isSizeWord, 4.U, 2.U)
-              }
+            // Game Pak ROM sources (0x08000000-0x0DFFFFFF) always increment, regardless of control.
+            val sourceInRom = if (regSource.getWidth >= 28) {
+              regSource(27) && regSource(26, 25) =/= 3.U
+            } else {
+              false.B
+            }
+            when (sourceInRom || control.sourceControl === DmaAddressControl.increment) {
+              regSource := regSource + Mux(isSizeWord, 4.U, 2.U)
+            } .elsewhen (control.sourceControl === DmaAddressControl.decrement) {
+              regSource := regSource - Mux(isSizeWord, 4.U, 2.U)
             }
           }
         }
       } .otherwise {
         // Complete Load
-        when (bus.CLKEN) {
+        when (bus.CLKEN && !regSourceInvalid) {
           when (isSizeWord) {
             dataLatch := bus.RDATA
           } .otherwise {
@@ -239,5 +294,8 @@ class Dma extends Module {
         }
       }
     }
+
+    higherChannelActive = higherChannelActive || active
+    higherChannelStarting = higherChannelStarting || (active && regStartup)
   }
 }

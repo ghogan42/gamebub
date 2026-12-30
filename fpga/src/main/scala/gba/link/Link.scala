@@ -353,7 +353,8 @@ class Link extends Module {
           when (isMaster) {
             // Master holds the data for a few more cycles (for the slave to read) before the
             // transfer completes. Hardware measures 5 cycles from the last rising edge to completion
-            // at any clock rate, counting the 1-cycle start delay (regSiocntStart) -- so 4 here.
+            // at any clock rate, counting the 1-cycle start delay (regSiocntStart) and the 3-cycle SI
+            // sample delay (regSampleDelay) -- so 1 here.
             regMasterHold := true.B
             regHoldCounter := 0.U
           } .otherwise {
@@ -876,9 +877,9 @@ class Link extends Module {
 }
 
 object Link {
-  /// Cycles from the last rising clock edge until a Normal mode master transfer completes
-  /// (on top of the 1-cycle start delay).
-  val NormalMasterHoldCycles = 4
+  /// Cycles from the last SI sample until a Normal mode master transfer completes. Together with
+  /// the 1-cycle start delay and the 3-cycle SI sample delay: 5 from the last rising clock edge.
+  val NormalMasterHoldCycles = 1
 
   class Ports extends Bundle {
     val so = Bool()
